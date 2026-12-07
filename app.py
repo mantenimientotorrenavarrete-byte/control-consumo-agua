@@ -1,14 +1,12 @@
 import hashlib
 from io import BytesIO
-import sqlite3
 from datetime import date
 from pathlib import Path
 from fpdf import FPDF
 import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
-
-DB_PATH = "consumo_agua.db"
+from supabase import create_client, Client
 
 st.set_page_config(
     page_title="Control de Consumo de Agua",
@@ -37,12 +35,6 @@ def pantalla_login():
     st.title("💧 Control de Consumo de Agua")
     st.subheader("Iniciar sesión")
 
-    if not Path(".streamlit/secrets.toml").exists():
-        st.warning(
-            "Estás usando credenciales por defecto (`admin` / `admin`). "
-            "Crea el archivo `.streamlit/secrets.toml` para configurar tu propia contraseña."
-        )
-
     with st.form("form_login"):
         usuario_ingresado = st.text_input("Usuario")
         password_ingresada = st.text_input("Contraseña", type="password")
@@ -65,154 +57,150 @@ if not st.session_state.get("autenticado", False):
     st.stop()
 
 
-# -------------------- BASE DE DATOS --------------------
-def get_conn():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
-
-
-def init_db():
-    with get_conn() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS medidores (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                codigo TEXT NOT NULL UNIQUE,
-                ubicacion TEXT,
-                empresa TEXT,
-                lectura_inicial REAL NOT NULL DEFAULT 0,
-                activo INTEGER NOT NULL DEFAULT 1
-            );
-            """
+# -------------------- CONEXIÓN SUPABASE --------------------
+@st.cache_resource
+def get_supabase() -> Client:
+    try:
+        url = st.secrets["supabase"]["url"]
+        key = st.secrets["supabase"]["key"]
+        return create_client(url, key)
+    except Exception as e:
+        st.error(
+            "No se encontraron las credenciales `[supabase]` en Secrets (`url` y `key`)."
         )
-        cols = [
-            row[1] for row in conn.execute("PRAGMA table_info(medidores);").fetchall()
-        ]
-        if "empresa" not in cols:
-            conn.execute("ALTER TABLE medidores ADD COLUMN empresa TEXT;")
-
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS lecturas (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                medidor_id INTEGER NOT NULL,
-                anio INTEGER NOT NULL,
-                mes INTEGER NOT NULL,
-                lectura_anterior REAL NOT NULL,
-                lectura_actual REAL NOT NULL,
-                consumo REAL NOT NULL,
-                fecha_registro TEXT NOT NULL,
-                UNIQUE(medidor_id, anio, mes),
-                FOREIGN KEY (medidor_id) REFERENCES medidores(id) ON DELETE CASCADE
-            );
-            """
-        )
+        st.stop()
 
 
-def obtener_medidores_orden_creacion(solo_activos=True):
-    query = "SELECT id, codigo, ubicacion, empresa, lectura_inicial, activo FROM medidores"
+supabase: Client = get_supabase()
+
+
+# -------------------- OPERACIONES DE BASE DE DATOS --------------------
+def obtener_medidores_orden_creacion(solo_activos=True) -> pd.DataFrame:
+    query = (
+        supabase.table("medidores")
+        .select("id, codigo, ubicacion, empresa, lectura_inicial, activo")
+        .order("id", desc=False)
+    )
     if solo_activos:
-        query += " WHERE activo = 1"
-    query += " ORDER BY id ASC;"
-    with get_conn() as conn:
-        return pd.read_sql_query(query, conn)
+        query = query.eq("activo", 1)
+    res = query.execute()
+    if not res.data:
+        return pd.DataFrame(
+            columns=["id", "codigo", "ubicacion", "empresa", "lectura_inicial", "activo"]
+        )
+    return pd.DataFrame(res.data)
 
 
 def lectura_referencia_para_periodo(
     medidor_id: int, lectura_inicial: float, anio: int, mes: int
-):
-    with get_conn() as conn:
-        df = pd.read_sql_query(
-            """
-            SELECT lectura_actual
-            FROM lecturas
-            WHERE medidor_id = ?
-              AND (anio < ? OR (anio = ? AND mes < ?))
-            ORDER BY anio DESC, mes DESC, id DESC
-            LIMIT 1;
-            """,
-            conn,
-            params=(medidor_id, anio, anio, mes),
-        )
-    if not df.empty:
-        return float(df.loc[0, "lectura_actual"])
+) -> float:
+    res = (
+        supabase.table("lecturas")
+        .select("anio, mes, lectura_actual")
+        .eq("medidor_id", medidor_id)
+        .lte("anio", anio)
+        .order("anio", desc=True)
+        .order("mes", desc=True)
+        .execute()
+    )
+    for row in res.data or []:
+        r_anio = int(row["anio"])
+        r_mes = int(row["mes"])
+        if r_anio < anio or (r_anio == anio and r_mes < mes):
+            return float(row["lectura_actual"])
     return float(lectura_inicial)
 
 
 def ya_existe_lectura(medidor_id: int, anio: int, mes: int) -> bool:
-    with get_conn() as conn:
-        df = pd.read_sql_query(
-            "SELECT 1 FROM lecturas WHERE medidor_id = ? AND anio = ? AND mes = ? LIMIT 1;",
-            conn,
-            params=(medidor_id, anio, mes),
-        )
-    return not df.empty
+    res = (
+        supabase.table("lecturas")
+        .select("id")
+        .eq("medidor_id", medidor_id)
+        .eq("anio", anio)
+        .eq("mes", mes)
+        .limit(1)
+        .execute()
+    )
+    return bool(res.data)
 
 
 def contar_registrados_periodo(anio: int, mes: int) -> int:
-    with get_conn() as conn:
-        df = pd.read_sql_query(
-            """
-            SELECT COUNT(DISTINCT l.medidor_id) AS total
-            FROM lecturas l
-            JOIN medidores m ON m.id = l.medidor_id
-            WHERE l.anio = ? AND l.mes = ? AND m.activo = 1;
-            """,
-            conn,
-            params=(anio, mes),
-        )
-    return int(df.loc[0, "total"]) if not df.empty else 0
+    med_activos = obtener_medidores_orden_creacion(solo_activos=True)
+    if med_activos.empty:
+        return 0
+    ids_activos = set(med_activos["id"].tolist())
+    res = (
+        supabase.table("lecturas")
+        .select("medidor_id")
+        .eq("anio", anio)
+        .eq("mes", mes)
+        .execute()
+    )
+    registrados = {
+        int(r["medidor_id"])
+        for r in (res.data or [])
+        if int(r["medidor_id"]) in ids_activos
+    }
+    return len(registrados)
 
 
-def obtener_lecturas_anio(anio: int):
-    with get_conn() as conn:
-        return pd.read_sql_query(
-            """
-            SELECT
-                l.id,
-                l.medidor_id,
-                m.codigo AS medidor,
-                m.ubicacion,
-                m.empresa,
-                l.anio,
-                l.mes,
-                l.lectura_anterior,
-                l.lectura_actual,
-                l.consumo,
-                l.fecha_registro
-            FROM lecturas l
-            JOIN medidores m ON m.id = l.medidor_id
-            WHERE l.anio = ?
-            ORDER BY l.mes ASC, m.id ASC;
-            """,
-            conn,
-            params=(anio,),
+def obtener_lecturas_anio(anio: int) -> pd.DataFrame:
+    med_df = obtener_medidores_orden_creacion(solo_activos=False)
+    if med_df.empty:
+        return pd.DataFrame()
+
+    res = (
+        supabase.table("lecturas")
+        .select(
+            "id, medidor_id, anio, mes, lectura_anterior, lectura_actual, consumo, fecha_registro"
         )
+        .eq("anio", anio)
+        .execute()
+    )
+    if not res.data:
+        return pd.DataFrame()
+
+    lec_df = pd.DataFrame(res.data)
+    med_info = med_df[["id", "codigo", "ubicacion", "empresa"]].rename(
+        columns={"id": "medidor_id", "codigo": "medidor"}
+    )
+    df = lec_df.merge(med_info, on="medidor_id", how="inner")
+    df = df.sort_values(by=["mes", "medidor_id"], ascending=[True, True])
+    columnas = [
+        "id",
+        "medidor_id",
+        "medidor",
+        "ubicacion",
+        "empresa",
+        "anio",
+        "mes",
+        "lectura_anterior",
+        "lectura_actual",
+        "consumo",
+        "fecha_registro",
+    ]
+    return df[columnas]
 
 
 def actualizar_lectura(lectura_id: int, lectura_anterior: float, lectura_actual: float):
     consumo = round(float(lectura_actual) - float(lectura_anterior), 2)
-    with get_conn() as conn:
-        conn.execute(
-            """
-            UPDATE lecturas
-            SET lectura_anterior = ?, lectura_actual = ?, consumo = ?, fecha_registro = ?
-            WHERE id = ?;
-            """,
-            (
-                float(lectura_anterior),
-                float(lectura_actual),
-                consumo,
-                date.today().isoformat(),
-                int(lectura_id),
-            ),
+    (
+        supabase.table("lecturas")
+        .update(
+            {
+                "lectura_anterior": float(lectura_anterior),
+                "lectura_actual": float(lectura_actual),
+                "consumo": consumo,
+                "fecha_registro": date.today().isoformat(),
+            }
         )
+        .eq("id", int(lectura_id))
+        .execute()
+    )
 
 
 def eliminar_lectura(lectura_id: int):
-    with get_conn() as conn:
-        conn.execute("DELETE FROM lecturas WHERE id = ?;", (int(lectura_id),))
+    supabase.table("lecturas").delete().eq("id", int(lectura_id)).execute()
 
 
 # -------------------- GRÁFICOS Y REPORTES A4 --------------------
@@ -357,7 +345,6 @@ def generar_pdf_a4(
 
     ancho_util = pdf.w - pdf.l_margin - pdf.r_margin
 
-    # Título
     pdf.set_font("Helvetica", "B", 15)
     pdf.set_x(pdf.l_margin)
     pdf.cell(
@@ -368,7 +355,6 @@ def generar_pdf_a4(
         new_y="NEXT",
     )
 
-    # Medidores y fecha (siempre dentro del ancho útil A4)
     pdf.set_font("Helvetica", "", 9.5)
     pdf.set_x(pdf.l_margin)
     pdf.multi_cell(
@@ -387,7 +373,6 @@ def generar_pdf_a4(
     )
     pdf.ln(2)
 
-    # Resumen
     total_anual = float(df_filtrado["consumo"].sum())
     meses_reg = int(df_filtrado["mes"].nunique())
     prom_mensual = total_anual / meses_reg if meses_reg else 0.0
@@ -409,12 +394,10 @@ def generar_pdf_a4(
     )
     pdf.ln(2)
 
-    # Gráfica ajustada al ancho útil A4
     img_copia = BytesIO(img_buffer.getvalue())
     pdf.image(img_copia, x=pdf.l_margin, w=ancho_util)
     pdf.ln(4)
 
-    # Resumen por medidor
     pdf.set_font("Helvetica", "B", 11)
     pdf.set_x(pdf.l_margin)
     pdf.cell(ancho_util, 7, "Resumen por Medidor", new_x="LMARGIN", new_y="NEXT")
@@ -438,8 +421,16 @@ def generar_pdf_a4(
 
     pdf.set_font("Helvetica", "", 8.5)
     for _, row in por_medidor.iterrows():
-        ubic_raw = row["ubicacion"] if pd.notna(row["ubicacion"]) and str(row["ubicacion"]).strip() else "-"
-        emp_raw = row["empresa"] if pd.notna(row["empresa"]) and str(row["empresa"]).strip() else "-"
+        ubic_raw = (
+            row["ubicacion"]
+            if pd.notna(row["ubicacion"]) and str(row["ubicacion"]).strip()
+            else "-"
+        )
+        emp_raw = (
+            row["empresa"]
+            if pd.notna(row["empresa"]) and str(row["empresa"]).strip()
+            else "-"
+        )
         ubic = texto_pdf_seguro(str(ubic_raw)[:26])
         emp = texto_pdf_seguro(str(emp_raw)[:25])
 
@@ -459,7 +450,6 @@ def generar_pdf_a4(
 
     pdf.ln(5)
 
-    # Detalle mensual
     pdf.set_font("Helvetica", "B", 11)
     pdf.set_x(pdf.l_margin)
     pdf.cell(ancho_util, 7, "Detalle Mensual de Lecturas", new_x="LMARGIN", new_y="NEXT")
@@ -485,8 +475,16 @@ def generar_pdf_a4(
 
     pdf.set_font("Helvetica", "", 8)
     for _, row in df_filtrado.iterrows():
-        ubic_raw = row["ubicacion"] if pd.notna(row["ubicacion"]) and str(row["ubicacion"]).strip() else "-"
-        emp_raw = row["empresa"] if pd.notna(row["empresa"]) and str(row["empresa"]).strip() else "-"
+        ubic_raw = (
+            row["ubicacion"]
+            if pd.notna(row["ubicacion"]) and str(row["ubicacion"]).strip()
+            else "-"
+        )
+        emp_raw = (
+            row["empresa"]
+            if pd.notna(row["empresa"]) and str(row["empresa"]).strip()
+            else "-"
+        )
         ubic = texto_pdf_seguro(str(ubic_raw)[:20])
         emp = texto_pdf_seguro(str(emp_raw)[:19])
 
@@ -527,11 +525,15 @@ def render_formulario_lote(anio: int, mes: int, clave_prefijo: str, titulo: str)
         f"Periodo: **{mes:02d}/{anio}** | Registrados en el periodo: **{registrados_mes}/{total_activos}** | Orden: creación (más antiguo primero)."
     )
 
-    filtro_txt = st.text_input(
-        "Buscar por código, ubicación o empresa (opcional)",
-        placeholder="Ej. 1901, Azotea o nombre de empresa...",
-        key=f"buscar_{clave_prefijo}_{anio}_{mes}",
-    ).strip().lower()
+    filtro_txt = (
+        st.text_input(
+            "Buscar por código, ubicación o empresa (opcional)",
+            placeholder="Ej. 1901, Azotea o nombre de empresa...",
+            key=f"buscar_{clave_prefijo}_{anio}_{mes}",
+        )
+        .strip()
+        .lower()
+    )
 
     if filtro_txt:
         mask = (
@@ -621,30 +623,23 @@ def render_formulario_lote(anio: int, mes: int, clave_prefijo: str, titulo: str)
                 continue
 
             consumo = round(item["lectura_act"] - item["lectura_ant"], 2)
-            a_guardar.append((item, consumo))
+            a_guardar.append(
+                {
+                    "medidor_id": item["medidor_id"],
+                    "anio": anio,
+                    "mes": mes,
+                    "lectura_anterior": item["lectura_ant"],
+                    "lectura_actual": item["lectura_act"],
+                    "consumo": consumo,
+                    "fecha_registro": date.today().isoformat(),
+                }
+            )
 
         for msg in alertas:
             st.warning(msg)
 
         if a_guardar:
-            with get_conn() as conn:
-                for item, consumo in a_guardar:
-                    conn.execute(
-                        """
-                        INSERT INTO lecturas (
-                            medidor_id, anio, mes, lectura_anterior, lectura_actual, consumo, fecha_registro
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?);
-                        """,
-                        (
-                            item["medidor_id"],
-                            anio,
-                            mes,
-                            item["lectura_ant"],
-                            item["lectura_act"],
-                            consumo,
-                            date.today().isoformat(),
-                        ),
-                    )
+            supabase.table("lecturas").insert(a_guardar).execute()
             st.success(
                 f"Se registraron {len(a_guardar)} lectura(s) para {mes:02d}/{anio}."
             )
@@ -652,8 +647,6 @@ def render_formulario_lote(anio: int, mes: int, clave_prefijo: str, titulo: str)
         elif not alertas:
             st.info("No había lecturas nuevas para registrar.")
 
-
-init_db()
 
 # -------------------- ENCABEZADO Y NAVEGACIÓN --------------------
 col_titulo, col_sesion = st.columns([4, 1])
@@ -876,7 +869,9 @@ elif seccion == "📊 Dashboard Anual":
                 .sort_values("consumo", ascending=False)
             )
             if tarifa_m3 > 0:
-                por_medidor["monto_estimado"] = (por_medidor["consumo"] * tarifa_m3).round(2)
+                por_medidor["monto_estimado"] = (por_medidor["consumo"] * tarifa_m3).round(
+                    2
+                )
             st.dataframe(por_medidor, use_container_width=True, hide_index=True)
 
             st.markdown("### Detalle de lecturas")
@@ -951,23 +946,22 @@ elif seccion == "⚙️ Medidores":
             st.error("El código del medidor es obligatorio.")
         else:
             try:
-                with get_conn() as conn:
-                    conn.execute(
-                        """
-                        INSERT INTO medidores (codigo, ubicacion, empresa, lectura_inicial, activo)
-                        VALUES (?, ?, ?, ?, 1);
-                        """,
-                        (
-                            codigo.strip().upper(),
-                            ubicacion.strip(),
-                            empresa.strip(),
-                            float(lectura_ini),
-                        ),
-                    )
+                supabase.table("medidores").insert(
+                    {
+                        "codigo": codigo.strip().upper(),
+                        "ubicacion": ubicacion.strip(),
+                        "empresa": empresa.strip(),
+                        "lectura_inicial": float(lectura_ini),
+                        "activo": 1,
+                    }
+                ).execute()
                 st.success(f"Medidor **{codigo.strip().upper()}** registrado.")
                 st.rerun()
-            except sqlite3.IntegrityError:
-                st.error("Ya existe un medidor con ese código.")
+            except Exception as e:
+                if "duplicate" in str(e).lower() or "unique" in str(e).lower():
+                    st.error("Ya existe un medidor con ese código.")
+                else:
+                    st.error(f"Error al registrar: {e}")
 
     st.markdown("### Medidores registrados")
     todos_med = obtener_medidores_orden_creacion(solo_activos=False)
@@ -1019,20 +1013,18 @@ elif seccion == "⚙️ Medidores":
             )
 
         if guardar_cambios_med:
-            with get_conn() as conn:
-                conn.execute(
-                    """
-                    UPDATE medidores
-                    SET ubicacion = ?, empresa = ?, lectura_inicial = ?, activo = ?
-                    WHERE id = ?;
-                    """,
-                    (
-                        edit_ubic.strip(),
-                        edit_emp.strip(),
-                        float(edit_ini),
-                        int(edit_activo),
-                        med_id_edit,
-                    ),
+            (
+                supabase.table("medidores")
+                .update(
+                    {
+                        "ubicacion": edit_ubic.strip(),
+                        "empresa": edit_emp.strip(),
+                        "lectura_inicial": float(edit_ini),
+                        "activo": int(edit_activo),
+                    }
                 )
+                .eq("id", med_id_edit)
+                .execute()
+            )
             st.success(f"Medidor **{fila_m['codigo']}** actualizado.")
             st.rerun()
