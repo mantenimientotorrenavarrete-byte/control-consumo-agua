@@ -14,6 +14,24 @@ st.set_page_config(
     layout="wide",
 )
 
+TOPE_CONTADOR = 100000.0  # Medidores de 5 dígitos enteros (máx. 99,999.99)
+UMBRAL_VUELTA = 90000.0   # Si la lectura anterior es >= 90,000 y la nueva es menor, asume vuelta
+
+
+def calcular_consumo(lectura_anterior: float, lectura_actual: float) -> tuple[float, bool, bool]:
+    """
+    Devuelve (consumo, hubo_vuelta, es_invalido).
+    Si el medidor da la vuelta tras 99,999.99, suma lo restante hasta 100,000.00 + lectura_actual.
+    """
+    ant = float(lectura_anterior)
+    act = float(lectura_actual)
+    if act < ant:
+        if ant >= UMBRAL_VUELTA:
+            consumo = round((TOPE_CONTADOR - ant) + act, 2)
+            return consumo, True, False
+        return 0.0, False, True
+    return round(act - ant, 2), False, False
+
 
 # -------------------- AUTENTICACIÓN --------------------
 def hash_password(password: str) -> str:
@@ -64,7 +82,7 @@ def get_supabase() -> Client:
         url = st.secrets["supabase"]["url"]
         key = st.secrets["supabase"]["key"]
         return create_client(url, key)
-    except Exception as e:
+    except Exception:
         st.error(
             "No se encontraron las credenciales `[supabase]` en Secrets (`url` y `key`)."
         )
@@ -183,7 +201,7 @@ def obtener_lecturas_anio(anio: int) -> pd.DataFrame:
 
 
 def actualizar_lectura(lectura_id: int, lectura_anterior: float, lectura_actual: float):
-    consumo = round(float(lectura_actual) - float(lectura_anterior), 2)
+    consumo, _, _ = calcular_consumo(lectura_anterior, lectura_actual)
     (
         supabase.table("lecturas")
         .update(
@@ -589,8 +607,9 @@ def render_formulario_lote(anio: int, mes: int, clave_prefijo: str, titulo: str)
                     label_visibility="collapsed",
                 )
             with c6:
-                consumo_est = round(float(valor_actual) - lectura_ant, 2)
-                st.write(f"{consumo_est:,.2f}")
+                consumo_est, hubo_vuelta, _ = calcular_consumo(lectura_ant, float(valor_actual))
+                etiqueta_cons = f"{consumo_est:,.2f} 🔄" if hubo_vuelta else f"{consumo_est:,.2f}"
+                st.write(etiqueta_cons)
 
             entradas.append(
                 {
@@ -616,13 +635,15 @@ def render_formulario_lote(anio: int, mes: int, clave_prefijo: str, titulo: str)
                 )
                 continue
 
-            if item["lectura_act"] < item["lectura_ant"]:
+            consumo, _, es_invalido = calcular_consumo(
+                item["lectura_ant"], item["lectura_act"]
+            )
+            if es_invalido:
                 alertas.append(
                     f"**{item['codigo']}**: la lectura actual ({item['lectura_act']:,.2f}) es menor que la anterior ({item['lectura_ant']:,.2f})."
                 )
                 continue
 
-            consumo = round(item["lectura_act"] - item["lectura_ant"], 2)
             a_guardar.append(
                 {
                     "medidor_id": item["medidor_id"],
@@ -755,7 +776,8 @@ elif seccion == "🕒 Consumos anteriores":
             borrar_ed = b_del.form_submit_button("Eliminar lectura")
 
         if guardar_ed:
-            if nueva_act < nueva_ant:
+            _, _, es_invalido_ed = calcular_consumo(nueva_ant, nueva_act)
+            if es_invalido_ed:
                 st.error("La lectura actual no puede ser menor que la lectura anterior.")
             else:
                 actualizar_lectura(lec_id_sel, nueva_ant, nueva_act)
